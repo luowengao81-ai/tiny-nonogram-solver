@@ -672,8 +672,10 @@ function bpSweeps(puzzle, grid, rowMsg, colMsg, scr, sweeps, damp) {
   }
 }
 
-// Greedy BP decimation for one large puzzle. Returns {grid, solved, steps, sweeps}.
-function solveLarge(puzzle) {
+// Greedy BP decimation for one large puzzle, parameterised by cfg
+// {sweeps0, sweepsStep, batch, damp}. The base cfg {25, 2, 3, 0.5} reproduces
+// the shipped v2 behaviour exactly (verified byte-identical on all test sets).
+function solveLargeCfg(puzzle, cfg) {
   const { width: W, height: H } = puzzle;
   let maxK = 0;
   for (const c of [...puzzle.rows, ...puzzle.cols]) if (c.length > maxK) maxK = c.length;
@@ -687,15 +689,16 @@ function solveLarge(puzzle) {
   const rowMsg = new Float64Array(W * H).fill(0.5);
   const colMsg = new Float64Array(W * H).fill(0.5);
   let sweeps = 0;
-  bpSweeps(puzzle, grid, rowMsg, colMsg, scr, 25, 0.5);
-  sweeps += 25;
+  bpSweeps(puzzle, grid, rowMsg, colMsg, scr, cfg.sweeps0, cfg.damp);
+  sweeps += cfg.sweeps0;
   let best = grid.slice(), bestKnown = countKnown(grid);
   const STEP_BUDGET = 400;
   for (let step = 0; step < STEP_BUDGET; step++) {
     if (status === 'solved') return { grid, solved: true, steps: step, sweeps };
     if (status !== 'stuck') return { grid: best, solved: false, steps: step, sweeps };
-    // Top-3 most confident unknown cells, single pass (no full sort).
-    let t0 = null, t1 = null, t2 = null;
+    // Top-`batch` most confident unknown cells, single pass (no full sort).
+    // Insertion uses strict >, so ties keep scan order (v2 top-3 semantics).
+    const tops = [];
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
       const idx = y * W + x;
       if (grid[idx] !== UNKNOWN) continue;
@@ -703,25 +706,76 @@ function solveLarge(puzzle) {
       const cc = Math.min(0.999999, Math.max(0.000001, colMsg[idx]));
       const p = (r * cc) / (r * cc + (1 - r) * (1 - cc));
       const conf = Math.abs(p - 0.5);
-      const cand = { idx, p, conf };
-      if (!t0 || conf > t0.conf) { t2 = t1; t1 = t0; t0 = cand; }
-      else if (!t1 || conf > t1.conf) { t2 = t1; t1 = cand; }
-      else if (!t2 || conf > t2.conf) { t2 = cand; }
+      let pos = tops.length;
+      for (let i = 0; i < tops.length; i++) if (conf > tops[i].conf) { pos = i; break; }
+      if (pos < cfg.batch) {
+        tops.splice(pos, 0, { idx, p, conf });
+        if (tops.length > cfg.batch) tops.length = cfg.batch;
+      }
     }
-    if (!t0) return { grid: best, solved: false, steps: step, sweeps };
-    const take = [t0, t1, t2].filter((c) => c !== null);
+    if (tops.length === 0) return { grid: best, solved: false, steps: step, sweeps };
     const dr = new Uint8Array(H), dc = new Uint8Array(W);
-    for (const cd of take) {
+    for (const cd of tops) {
       grid[cd.idx] = cd.p >= 0.5 ? FILLED : EMPTY;
       dr[(cd.idx / W) | 0] = 1;
       dc[cd.idx % W] = 1;
     }
     status = lineSolve(ctx, grid, dr, dc);
     if (countKnown(grid) > bestKnown) { best = grid.slice(); bestKnown = countKnown(grid); }
-    bpSweeps(puzzle, grid, rowMsg, colMsg, scr, 2, 0.5);
-    sweeps += 2;
+    bpSweeps(puzzle, grid, rowMsg, colMsg, scr, cfg.sweepsStep, cfg.damp);
+    sweeps += cfg.sweepsStep;
   }
   return { grid: best, solved: false, steps: STEP_BUDGET, sweeps };
+}
+
+// ---------------------------------------------------------------------------
+// Endgame exact repair (v3): given a COMPLETE grid (no UNKNOWNs) that breaks
+// only a few lines, freeze every cell outside the broken rows/columns and run
+// the exact placement-branching search over the freed subgrid. Measured on
+// the failing larges: solves need <= ~150 line solves, refutations <= ~3k,
+// so the counted cap of 30k is generous and bounds the worst case to ~1 s.
+// Returns {grid, solved, work}; on failure the seed grid is returned as-is.
+
+function brokenLines(puzzle, grid) {
+  const { width: W, height: H, rows, cols } = puzzle;
+  const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+  const br = [], bc = [];
+  for (let y = 0; y < H; y++) if (!same(lineClue(grid.subarray(y * W, (y + 1) * W)), rows[y])) br.push(y);
+  for (let x = 0; x < W; x++) {
+    const col = [];
+    for (let y = 0; y < H; y++) col.push(grid[y * W + x]);
+    if (!same(lineClue(col), cols[x])) bc.push(x);
+  }
+  return { br, bc, total: br.length + bc.length };
+}
+
+function completedGrid(grid) {
+  const g = grid.slice();
+  for (let i = 0; i < g.length; i++) if (g[i] === UNKNOWN) g[i] = EMPTY;
+  return g;
+}
+
+const REPAIR_MAX_BROKEN = 6;
+const REPAIR_WORK_CAP = 30000;
+
+function repairGrid(puzzle, seedComplete) {
+  const { width: W, height: H } = puzzle;
+  const { br, bc, total } = brokenLines(puzzle, seedComplete);
+  if (total === 0) return { grid: seedComplete, solved: true, work: 0 };
+  if (total > REPAIR_MAX_BROKEN) return { grid: seedComplete, solved: false, work: 0 };
+  const grid = seedComplete.slice();
+  const inR = new Uint8Array(H), inC = new Uint8Array(W);
+  for (const y of br) inR[y] = 1;
+  for (const x of bc) inC[x] = 1;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    if (inR[y] || inC[x]) grid[y * W + x] = UNKNOWN;
+  }
+  let maxK = 0;
+  for (const c of [...puzzle.rows, ...puzzle.cols]) if (c.length > maxK) maxK = c.length;
+  const ctx = { puzzle, ws: makeWorkspace(Math.max(W, H), maxK), work: 0, budget: REPAIR_WORK_CAP };
+  const r = search(ctx, grid, null, null);
+  if (r === 'solved') return { grid, solved: true, work: ctx.work };
+  return { grid: seedComplete, solved: false, work: ctx.work };
 }
 
 // ---------------------------------------------------------------------------
@@ -737,6 +791,35 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 let estMs = 0;
 const SWEEP_MS = 4, WORK_MS = 0.022, EST_CAP = 16000;
+// v3 stages, all charged to the same counted-work guard (never the clock):
+// a repair attempt reserves 700 est-ms (~32k line solves at WORK_MS; measured
+// repairs conclude in <= ~3k), an extra BP config reserves 3,300 (~825 sweeps;
+// the most any single BP run has used). A stage runs only if its reserve
+// still fits under EST_CAP; actual work is charged after it runs.
+const REPAIR_RESERVE = 700, CFG_RESERVE = 3300;
+const CFG_BASE = { sweeps0: 25, sweepsStep: 2, batch: 3, damp: 0.5 };
+const CFG_B = { sweeps0: 25, sweepsStep: 2, batch: 3, damp: 0.35 };
+const DBG = process.env.NG_DEBUG ? (o) => console.error(JSON.stringify(o)) : null;
+
+// Try repair on a failed BP/DFS result's completed grid. Returns the repaired
+// grid or null. Charges the guard for the work actually used.
+function tryRepair(puzzle, partialGrid) {
+  if (estMs + REPAIR_RESERVE > EST_CAP) return null;
+  const seed = completedGrid(partialGrid);
+  if (brokenLines(puzzle, seed).total > REPAIR_MAX_BROKEN) return null;
+  const r = repairGrid(puzzle, seed);
+  estMs += r.work * WORK_MS;
+  return r.solved ? r.grid : null;
+}
+
+// The failed-attempt grid to emit: the completed grid with the fewest broken
+// lines (ties keep the earlier attempt, so v2's choice wins when tied).
+function betterEmit(puzzle, cur, candPartial) {
+  const cand = completedGrid(candPartial);
+  if (cur === null) return cand;
+  return brokenLines(puzzle, cand).total < brokenLines(puzzle, cur).total ? cand : cur;
+}
+
 for (const id of readdirSync(I).sort()) {
   const puzzle = readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
   const n = puzzle.width * puzzle.height;
@@ -745,27 +828,52 @@ for (const id of readdirSync(I).sort()) {
     const r = solvePuzzle(puzzle, 100000, 25000);
     grid = r.grid;
     estMs += r.work * WORK_MS;
-    if (process.env.NG_DEBUG) console.error(JSON.stringify({ id, method: 'dfs', solved: r.solved, work: r.work }));
+    if (DBG) DBG({ id, method: 'dfs', solved: r.solved, work: r.work });
   } else if (n <= 2500) {
-    const b = solveLarge(puzzle);
+    const b = solveLargeCfg(puzzle, CFG_BASE);
     estMs += b.sweeps * SWEEP_MS;
     if (b.solved) {
       grid = b.grid;
-    } else if (estMs + 400000 * WORK_MS <= EST_CAP) {
-      const r = solvePuzzle(puzzle, 400000, 100000);
-      estMs += r.work * WORK_MS;
-      grid = r.solved ? r.grid : b.grid;
-      if (process.env.NG_DEBUG) console.error(JSON.stringify({ id, method: 'bp+dfs', bpSolved: false, dfsSolved: r.solved, dfsWork: r.work }));
+      if (DBG) DBG({ id, method: 'bp', solved: true, steps: b.steps, sweeps: b.sweeps });
     } else {
-      grid = b.grid;
-      if (process.env.NG_DEBUG) console.error(JSON.stringify({ id, method: 'bp', bpSolved: false, fallbackSkipped: true }));
+      const rep = tryRepair(puzzle, b.grid);
+      if (rep) {
+        grid = rep;
+        if (DBG) DBG({ id, method: 'bp+repair', solved: true });
+      } else if (estMs + 400000 * WORK_MS <= EST_CAP) {
+        const r = solvePuzzle(puzzle, 400000, 100000);
+        estMs += r.work * WORK_MS;
+        if (r.solved) {
+          grid = r.grid;
+        } else {
+          const rep2 = tryRepair(puzzle, r.grid);
+          grid = rep2 ?? betterEmit(puzzle, completedGrid(b.grid), r.grid);
+        }
+        if (DBG) DBG({ id, method: 'bp+dfs', bpSolved: false, dfsSolved: r.solved, dfsWork: r.work });
+      } else {
+        grid = b.grid;
+        if (DBG) DBG({ id, method: 'bp', bpSolved: false, fallbackSkipped: true });
+      }
     }
-    if (process.env.NG_DEBUG && b.solved) console.error(JSON.stringify({ id, method: 'bp', solved: true, steps: b.steps, sweeps: b.sweeps }));
   } else {
-    const b = solveLarge(puzzle);
-    estMs += b.sweeps * SWEEP_MS;
-    grid = b.grid;
-    if (process.env.NG_DEBUG) console.error(JSON.stringify({ id, method: 'bp', solved: b.solved, steps: b.steps, sweeps: b.sweeps }));
+    // Large: base config, then (guard permitting) repair, alternate config
+    // B as an extra decimation trajectory, followed by repair. (A third
+    // config C was measured and dropped: it never solved or won the emit
+    // choice, and cost ~6 s per failing large — draw D hit 46 s with it.)
+    let emit = null;
+    let solvedGrid = null;
+    const attempts = [CFG_BASE, CFG_B];
+    for (let ai = 0; ai < attempts.length && !solvedGrid; ai++) {
+      if (ai > 0 && estMs + CFG_RESERVE > EST_CAP) break;
+      const b = solveLargeCfg(puzzle, attempts[ai]);
+      estMs += b.sweeps * SWEEP_MS;
+      if (DBG) DBG({ id, method: 'bp', cfg: ai, solved: b.solved, steps: b.steps, sweeps: b.sweeps });
+      if (b.solved) { solvedGrid = b.grid; break; }
+      emit = betterEmit(puzzle, emit, b.grid);
+      const rep = tryRepair(puzzle, b.grid);
+      if (rep) { solvedGrid = rep; if (DBG) DBG({ id, method: 'repair', cfg: ai, solved: true }); }
+    }
+    grid = solvedGrid ?? emit;
   }
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, grid));
